@@ -11,7 +11,7 @@ import { writeIntention, prioritizeReviews } from "./lib/intentions.js";
 import { requestManifest } from "./lib/request-manifest.js";
 import { validInterpretation } from "./lib/interpretation-schema.js";
 import { durableDatabase } from "./lib/durable-db.js";
-import { receiveUpdate, drainUpdates } from "./lib/telegram-inbox.js";
+import { receiveUpdate, createInboxWorker } from "./lib/telegram-inbox.js";
 import { providerCapabilities } from './lib/provider-capabilities.js';
 import { compileContext } from './lib/context-compiler.js';
 import { structuredResult } from './lib/structured-result.js';
@@ -8511,14 +8511,8 @@ async function handleTelegramUpdateUnlocked(botConfig, update) {
   }
 }
 
-let telegramInboxRunning = false;
-async function processTelegramInbox() {
-  if (telegramInboxRunning) return;
-  telegramInboxRunning = true;
-  try { await drainUpdates(supabase, telegramBotsByKey, handleTelegramUpdate); }
-  catch (error) { console.error('[TELEGRAM INBOX]', error.message); }
-  finally { telegramInboxRunning = false; }
-}
+const processTelegramInbox = createInboxWorker(supabase, telegramBotsByKey, handleTelegramUpdate,
+  (error,botKey) => console.error('[TELEGRAM INBOX]',botKey,error.message));
 
 app.post("/telegram/:botKey", async (req, res) => {
   const botConfig = telegramBotsByKey.get(req.params.botKey);
@@ -8533,7 +8527,7 @@ app.post("/telegram/:botKey", async (req, res) => {
   try {
     const stored = await receiveUpdate(supabase, botConfig.key, req.body);
     res.sendStatus(200);
-    if (stored) void processTelegramInbox();
+    if (stored) void processTelegramInbox(botConfig.key);
   } catch { res.status(503).json({error:'Update persistence unavailable'}); }
 });
 
