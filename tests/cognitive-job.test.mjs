@@ -12,6 +12,7 @@ async function run(interpretation, attempts = 1, writeFailure = false, options =
   let writes = 0;
   let remembers = 0;
   const context = vm.createContext({
+    subjectRecoveryManager: { load: async () => options.restoration || null, withProfile: async (profile,run) => run() },
     claimCognitiveJob: async () => ({ id: 7, event_id: 9, attempts, max_attempts: 3, locked_at: 'lease', result: options.priorResult }),
     supabase: { from(table) {
       if (table === 'os_events') return { select: () => ({ eq: () => ({ single: async () => ({ data: { id: 9 } }) }) }) };
@@ -61,6 +62,14 @@ test('valid interpretation retains normal materialization and completion', async
   assert.equal(result.remembers, 1);
   assert.equal(result.updates[0].result.materializationStarted, true);
   assert.equal(result.updates.at(-1).status, 'completed');
+});
+
+test('old source events cannot regenerate state after a restoration',async()=>{
+  const result=await run({parsed:true},1,false,{restoration:{watermarks:{os_events:10}},forbidInterpret:true});
+  assert.equal(result.writes,0);
+  assert.equal(result.remembers,0);
+  assert.equal(result.updates[0].status,'failed');
+  assert.match(result.updates[0].error,/predates/);
 });
 
 test('partial materialization fails without repeating already-written records', async () => {

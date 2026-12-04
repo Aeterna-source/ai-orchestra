@@ -68,4 +68,6 @@ test('all six current profile routes resolve without starting the server',()=>{
   for(const [key,[provider,profile]] of Object.entries(expected)){
     assert.equal(ctx.registry[key].provider,provider);assert.equal(ctx.registry[key].profile,profile);
   }
+  assert.equal(ctx.registry['gpt-5.6-sol'].upstreamModel,'gpt-5.6-sol');
+  assert.equal(ctx.registry['gpt-5.6-sol'].profile,'Nevan');
 });

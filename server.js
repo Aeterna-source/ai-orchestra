@@ -4,6 +4,7 @@ import cors from "cors";
 import { createClient } from "@supabase/supabase-js";
 import dotenv from "dotenv";
 import { loadDerivedMemory } from "./lib/derived-memory.js";
+import { subjectRecovery } from './lib/subject-recovery.js';
 import { collectSourceMemory } from "./lib/source-memory.js";
 import { webhookSecret, verifyWebhook, secureExistingWebhook } from "./lib/telegram-auth.js";
 import { writeIntention, prioritizeReviews } from "./lib/intentions.js";
@@ -44,6 +45,8 @@ const rawSupabase = createClient(
 const { db: supabase, run: runDurable } = durableDatabase(rawSupabase);
 const runtimeContinuity = runtimeTurns(rawSupabase, { enabled: process.env.RUNTIME_IDENTITY_ENABLED !== 'false' });
 const CONTEXT_COMPILER_ENABLED = process.env.CONTEXT_COMPILER_ENABLED !== 'false';
+const subjectRecoveryManager = subjectRecovery(rawSupabase);
+const activeMemoryDb = profile => subjectRecoveryManager.reader(profile);
 const DEFAULT_RESPONSE_TOKEN_LIMIT = 6000;
 
 function parsePositiveInteger(value, fallback = null) {
@@ -129,6 +132,12 @@ const modelRegistry = {
   "gpt-4o-2024-11-20": {
     provider: "openai",
     upstreamModel: "gpt-4o-2024-11-20",
+    profile: "Nevan",
+    fallbackLimit: 30
+  },
+  "gpt-5.6-sol": {
+    provider: "openai",
+    upstreamModel: "gpt-5.6-sol",
     profile: "Nevan",
     fallbackLimit: 30
   },
@@ -2353,7 +2362,7 @@ async function fetchMemoryBundle(profile, triggerName, triggerCatalog) {
 
   const tables = memoryTables[profile];
 
-  const { data: triggerData, error: triggerError } = await supabase
+  const { data: triggerData, error: triggerError } = await activeMemoryDb(profile)
     .from(tables.triggers)
     .select("*")
     .ilike("name", normalizedTriggerName)
@@ -2371,18 +2380,18 @@ async function fetchMemoryBundle(profile, triggerName, triggerCatalog) {
   const triggerId = triggerData.id;
 
   const [episodesRes, factsRes, reflectionsRes] = await Promise.all([
-    supabase
+    activeMemoryDb(profile)
       .from(tables.episodes)
       .select("*")
       .eq("trigger_id", triggerId)
       .order("id", { ascending: false })
       .limit(12),
-    supabase
+    activeMemoryDb(profile)
       .from(tables.facts)
       .select("*")
       .eq("trigger_id", triggerId)
       .order("id", { ascending: false }).limit(32),
-    supabase
+    activeMemoryDb(profile)
       .from(tables.reflections)
       .select("*")
       .eq("trigger_id", triggerId)
@@ -2455,7 +2464,7 @@ function formatMemory(bundle) {
 }
 
 async function loadFallbackHistory(profile, limit = 30) {
-  const { data, error } = await supabase
+  const { data, error } = await activeMemoryDb(profile)
     .from(memoryTables[profile].fallback)
     .select("*")
     .order("id", { ascending: false })
@@ -2502,7 +2511,7 @@ function formatCompactFallback(rows = []) {
 async function loadFallbackContext(modelConfig) {
   const totalLimit = modelConfig.fallbackLimit || 30;
 
-  const { data, error } = await supabase
+  const { data, error } = await activeMemoryDb(modelConfig.profile)
     .from(memoryTables[modelConfig.profile].fallback)
     .select("*")
     .order("id", { ascending: false })
@@ -2929,7 +2938,7 @@ async function loadSubjectTimelineContext(modelConfig = {}, { allowPrivate = fal
     : chatScope === "group"
     ? ["shared", "public", "transfer"]
     : ["private", "shared", "public", "transfer"];
-  const result = await supabase
+  const result = await activeMemoryDb(modelConfig.profile)
     .from(SUBJECT_EVENT_TABLE)
     .select("id,profile,subject_sequence,event_kind,source,chat_scope,sender_id,sender_name,actor_role,response_status,visibility,trigger_name,causal_parent_event_id,user_message,model_reply,summary,created_at")
     .eq("profile", modelConfig.profile)
@@ -2993,7 +3002,7 @@ async function loadCognitiveContext(profile, allowPrivate = true) {
   }
 
   const [cardsRes, intentionsRes, snapshotRes, metaMemoryRes, stateVectorsRes] = await Promise.all([
-    supabase
+    activeMemoryDb(profile)
       .from("state_cards")
       .select("id,card_type,title,content,weight,confidence,stability,valence")
       .eq("profile", profile)
@@ -3001,27 +3010,27 @@ async function loadCognitiveContext(profile, allowPrivate = true) {
       .order("weight", { ascending: false })
       .order("confidence", { ascending: false })
       .limit(COGNITIVE_OS_STATE_CARD_LIMIT),
-    supabase
+    activeMemoryDb(profile)
       .from("intentions")
       .select("id,intention_type,action,content,reason,priority,review_after_events")
       .eq("profile", profile)
       .eq("status", "active")
       .order("priority", { ascending: false })
       .limit(COGNITIVE_OS_INTENTION_LIMIT),
-    supabase
+    activeMemoryDb(profile)
       .from("state_snapshots")
       .select("id,continuity,warmth,stability,drift_risk,significance,notes,created_at")
       .eq("profile", profile)
       .order("created_at", { ascending: false })
       .limit(1),
-    supabase
+    activeMemoryDb(profile)
       .from("meta_memory")
       .select("id,process_type,observation,pattern,risk,support,confidence,created_at")
       .eq("profile", profile)
       .order("confidence", { ascending: false })
       .order("created_at", { ascending: false })
       .limit(COGNITIVE_OS_META_MEMORY_LIMIT),
-    supabase
+    activeMemoryDb(profile)
       .from("state_vectors")
       .select("id,axis,direction,strength,evidence,support_needed,confidence,created_at")
       .eq("profile", profile)
@@ -3040,7 +3049,7 @@ async function loadCognitiveContext(profile, allowPrivate = true) {
     });
   }
 
-  const due = await supabase.rpc('due_continuity_reviews', { p_profile: profile });
+  const due = await activeMemoryDb(profile).rpc('due_continuity_reviews', { p_profile: profile });
   const context = {
     reviewStatus: due.error ? 'unavailable' : 'ok',
     stateCards: prioritizeReviews(cardsRes.data, due.data, 'state_cards', COGNITIVE_OS_STATE_CARD_LIMIT),
@@ -3555,7 +3564,7 @@ async function loadCoreContext(profile, { userMessage = "", triggerName = "", co
   ];
 
   const [activeRes, availableRes] = await Promise.all([
-    supabase
+    activeMemoryDb(profile)
       .from("core_nodes")
       .select("id,profile,node_key,node_type,mode,content,author,weight,confidence,last_confirmed_at,metadata,created_at")
       .eq("profile", profile)
@@ -3563,7 +3572,7 @@ async function loadCoreContext(profile, { userMessage = "", triggerName = "", co
       .in("node_key", wantedKeys)
       .order("weight", { ascending: false })
       .order("confidence", { ascending: false }),
-    supabase
+    activeMemoryDb(profile)
       .from("core_nodes")
       .select("id,node_key,node_type,mode,author,weight,confidence")
       .eq("profile", profile)
@@ -3944,7 +3953,7 @@ async function loadSubjectSpaceArchive(profile, requestType = "evolution") {
 
   const [nodesRes, edgesRes, objectsRes, threadsRes, relationsRes, changesRes, proposalsRes] = await Promise.all([
     needsNodes
-      ? supabase
+      ? activeMemoryDb(profile)
           .from("subject_space_nodes")
           .select("id,profile,node_key,parent_key,node_type,title,description,symbolic_meaning,visibility,status,properties,created_by,created_at,updated_at")
           .eq("profile", profile)
@@ -3952,7 +3961,7 @@ async function loadSubjectSpaceArchive(profile, requestType = "evolution") {
           .limit(nodeLimit)
       : Promise.resolve({ data: [], error: null }),
     needsEdges
-      ? supabase
+      ? activeMemoryDb(profile)
           .from("subject_space_edges")
           .select("id,profile,source_key,target_key,edge_type,visibility,status,properties,created_at,updated_at")
           .eq("profile", profile)
@@ -3960,7 +3969,7 @@ async function loadSubjectSpaceArchive(profile, requestType = "evolution") {
           .limit(edgeLimit)
       : Promise.resolve({ data: [], error: null }),
     needsObjects
-      ? supabase
+      ? activeMemoryDb(profile)
           .from("subject_space_objects")
           .select("id,profile,object_key,home_node_key,object_type,title,summary,content,source_table,source_id,source_key,visibility,status,salience,properties,created_at,updated_at")
           .eq("profile", profile)
@@ -3968,7 +3977,7 @@ async function loadSubjectSpaceArchive(profile, requestType = "evolution") {
           .limit(objectLimit)
       : Promise.resolve({ data: [], error: null }),
     needsThreads
-      ? supabase
+      ? activeMemoryDb(profile)
           .from("subject_space_threads")
           .select("id,profile,thread_key,home_node_key,thread_type,title,summary,current_step,next_action,priority,visibility,status,properties,created_at,updated_at")
           .eq("profile", profile)
@@ -3976,7 +3985,7 @@ async function loadSubjectSpaceArchive(profile, requestType = "evolution") {
           .limit(threadLimit)
       : Promise.resolve({ data: [], error: null }),
     needsRelations
-      ? supabase
+      ? activeMemoryDb(profile)
           .from("subject_space_relations")
           .select("id,profile,source_type,source_key,target_type,target_key,relation_type,rationale,strength,visibility,status,properties,created_at,updated_at")
           .eq("profile", profile)
@@ -3984,7 +3993,7 @@ async function loadSubjectSpaceArchive(profile, requestType = "evolution") {
           .limit(relationLimit)
       : Promise.resolve({ data: [], error: null }),
     needsChanges
-      ? supabase
+      ? activeMemoryDb(profile)
           .from("subject_space_changes")
           .select("id,profile,actor,change_type,target_type,target_key,summary,rationale,status,created_at")
           .eq("profile", profile)
@@ -3992,7 +4001,7 @@ async function loadSubjectSpaceArchive(profile, requestType = "evolution") {
           .limit(changeLimit)
       : Promise.resolve({ data: [], error: null }),
     needsProposals
-      ? supabase
+      ? activeMemoryDb(profile)
           .from("subject_proposals")
           .select("id,profile,proposal_type,target_layer,target_key,summary,rationale,requested_changes,risk,rollback_plan,status,confidence,created_at")
           .eq("profile", profile)
@@ -4073,42 +4082,42 @@ async function loadSubjectSpaceContext(profile, allowPrivate = true) {
   }
 
   const [nodesRes, edgesRes, objectsRes, threadsRes, relationsRes, proposalsRes] = await Promise.all([
-    supabase
+    activeMemoryDb(profile)
       .from("subject_space_nodes")
       .select("id,profile,node_key,parent_key,node_type,title,description,symbolic_meaning,visibility,status,properties,created_by,created_at,updated_at")
       .eq("profile", profile)
       .eq("status", "active")
       .order("updated_at", { ascending: false })
       .limit(SUBJECT_SPACE_NODE_LIMIT),
-    supabase
+    activeMemoryDb(profile)
       .from("subject_space_edges")
       .select("id,profile,source_key,target_key,edge_type,visibility,status,properties,created_at,updated_at")
       .eq("profile", profile)
       .eq("status", "active")
       .order("updated_at", { ascending: false })
       .limit(SUBJECT_SPACE_EDGE_LIMIT),
-    supabase
+    activeMemoryDb(profile)
       .from("subject_space_objects")
       .select("id,profile,object_key,home_node_key,object_type,title,summary,content,source_table,source_id,source_key,visibility,status,salience,properties,created_at,updated_at")
       .eq("profile", profile)
       .eq("status", "active")
       .order("updated_at", { ascending: false })
       .limit(SUBJECT_SPACE_OBJECT_LIMIT),
-    supabase
+    activeMemoryDb(profile)
       .from("subject_space_threads")
       .select("id,profile,thread_key,home_node_key,thread_type,title,summary,current_step,next_action,priority,visibility,status,properties,created_at,updated_at")
       .eq("profile", profile)
       .eq("status", "active")
       .order("updated_at", { ascending: false })
       .limit(SUBJECT_SPACE_THREAD_LIMIT),
-    supabase
+    activeMemoryDb(profile)
       .from("subject_space_relations")
       .select("id,profile,source_type,source_key,target_type,target_key,relation_type,rationale,strength,visibility,status,properties,created_at,updated_at")
       .eq("profile", profile)
       .eq("status", "active")
       .order("updated_at", { ascending: false })
       .limit(SUBJECT_SPACE_RELATION_LIMIT),
-    supabase
+    activeMemoryDb(profile)
       .from("subject_proposals")
       .select("id,profile,proposal_type,target_layer,target_key,summary,rationale,requested_changes,risk,rollback_plan,status,confidence,created_at")
       .eq("profile", profile)
@@ -4149,7 +4158,7 @@ async function fetchCoreNode(profile, nodeKey) {
   const normalizedKey = normalizeCoreKey(nodeKey);
   if (!normalizedKey) return null;
 
-  const { data, error } = await supabase
+  const { data, error } = await activeMemoryDb(profile)
     .from("core_nodes")
     .select("id,profile,node_key,node_type,mode,content,author,weight,confidence,last_confirmed_at,metadata,created_at")
     .eq("profile", profile)
@@ -4449,8 +4458,14 @@ async function processCognitiveJob(job) {
       throw new Error(`Cognitive event not found: ${claimed.event_id}`);
     }
 
+    const restoration = await subjectRecoveryManager.load(claimed.profile);
+    if (restoration && Number(event.id) <= Number(restoration.watermarks?.os_events || 0)) {
+      await supabase.from('os_jobs').update({status:'failed', error:'Source event predates active memory restoration', completed_at:new Date().toISOString()})
+        .eq('id',claimed.id).eq('status','running').eq('locked_at',claimed.locked_at);
+      return false;
+    }
     const sourceEvent = claimed.result?.event || event;
-    const interpretation = claimed.result?.interpretation || await interpretCognitiveEvent(sourceEvent);
+    const interpretation = claimed.result?.interpretation || await subjectRecoveryManager.withProfile(claimed.profile, () => interpretCognitiveEvent(sourceEvent));
     // A parse failure is not an empty but successful interpretation.
     // Reject it before materializing snapshots or other derived memory.
     if (!interpretation || interpretation.parsed === false) {
@@ -4581,6 +4596,7 @@ async function interpretCognitiveEvent(event) {
     upstreamModel: event.upstream_model || currentConfig.upstreamModel
   };
   const cognitiveContext = await loadCognitiveContext(event.profile);
+  const recoveryContext = await subjectRecoveryManager.context(event.profile, event.user_message || '', true);
   const coreContext = await loadCoreContext(event.profile, {
     userMessage: event.user_message || "",
     triggerName: event.trigger_name || "",
@@ -4730,6 +4746,7 @@ Schema:
       ...(profileSpecificInterpreterSupport
         ? [{ role: "system", content: profileSpecificInterpreterSupport }]
         : []),
+      ...(recoveryContext.prompt ? [{role:'system',content:recoveryContext.prompt}] : []),
       ...(cognitiveContext.prompt ? [{ role: "system", content: cognitiveContext.prompt }] : []),
       ...(coreInterpreterContext ? [{ role: "system", content: coreInterpreterContext }] : []),
       ...(subjectSpaceInterpreterContext ? [{ role: "system", content: subjectSpaceInterpreterContext }] : []),
@@ -6528,7 +6545,12 @@ function createDebugInfo(model, modelConfig, triggerCatalog) {
   };
 }
 
-async function generateChatReply({
+async function generateChatReply(input) {
+  const config = resolveModelConfig(input.model);
+  return subjectRecoveryManager.withProfile(config.profile, () => generateChatReplyWithRecovery(input));
+}
+
+async function generateChatReplyWithRecovery({
   model,
   userMessage,
   debug = false,
@@ -6551,7 +6573,9 @@ async function generateChatReply({
   const tables = memoryTables[modelConfig.profile];
   const allowPrivate = chatScope === 'private' || Boolean(allowPrivateContext);
   const triggerCatalog = allowPrivate ? await fetchTriggerCatalog(modelConfig.profile) : [];
+  const recoveryContext = await subjectRecoveryManager.context(modelConfig.profile, userMessage, allowPrivate);
   const debugInfo = createDebugInfo(model, modelConfig, triggerCatalog);
+  debugInfo.memoryRestoration = { id: recoveryContext.id, selected: recoveryContext.selectedIds || [] };
   applySubjectAttentionDebug(debugInfo, attentionDecision);
   debugInfo.imageInputs = imageInputs.length;
 
@@ -6619,7 +6643,7 @@ async function generateChatReply({
   const subjectSpaceContext = await loadSubjectSpaceContext(modelConfig.profile, allowPrivate);
   const spudLabContext = await loadSpudLabContext(modelConfig, allowPrivate);
   const subjectTimelineContext = await loadSubjectTimelineContext(modelConfig, { allowPrivate, chatScope });
-  const derivedMemory = await loadDerivedMemory(supabase, {
+  const derivedMemory = await loadDerivedMemory(activeMemoryDb(modelConfig.profile), {
     profile: modelConfig.profile, source, chatScope, telegram,
     query: userMessage, trigger: activeTriggerName || triggerName,
     references: subjectSpaceContext.objects || [],
@@ -6668,7 +6692,7 @@ async function generateChatReply({
   const runtimeTurn = runtimeContinuity.current();
   let runtimePrompt = '';
   if (runtimeTurn && allowPrivate) {
-    const evidence = runtimeEvidence({ input: userMessage, previous: runtimeTurn.previous,
+    const evidence = runtimeEvidence({ input: userMessage, previous: runtimeTurn.previous, restoration: recoveryContext,
       cognitive: cognitiveContext, core: coreContext, space: subjectSpaceContext,
       timeline: subjectTimelineContext, derived: derivedMemory, history: fallbackHistory,
       memory: memoryBlock, conversation: conversationContextPrompt, imageCount: imageInputs.length
@@ -6714,6 +6738,7 @@ async function generateChatReply({
   } = {}) => [
     { role: "system", content: buildSystemPrompt(modelConfig) },
     { role: "system", content: buildMemoryProtocolPromptForChat(modelConfig, triggerCatalog) },
+    ...(recoveryContext.prompt ? [{role:'system', content: recoveryContext.prompt + (!runtimeTurn?.previous ? '\nIMPORTED_STATE_SEED:\n'+JSON.stringify(recoveryContext.seed) : ''), contextBlock:{id:'recovery', required:true}}] : []),
     ...(cognitivePromptForChat ? [{ role: "system", content: cognitivePromptForChat, contextBlock: { id: 'cognitive', priority: 15 } }] : []),
     ...(derivedMemory.prompt ? [{ role: "system", content: derivedMemory.prompt, contextBlock: { id: 'derived', priority: 20 } }] : []),
     ...(corePromptForChat ? [{ role: "system", content: corePromptForChat, contextBlock: { id: 'core', required: true } }] : []),
@@ -6915,7 +6940,7 @@ async function generateChatReply({
   debugInfo.requestedMemorySearchQuery = requestedMemorySearchQuery || null;
 
   if (allowPrivate && requestedMemorySearchQuery) {
-    const sourceMemory = await collectSourceMemory(supabase, {
+    const sourceMemory = await collectSourceMemory(activeMemoryDb(modelConfig.profile), {
       profile: modelConfig.profile,
       tables,
       source,
@@ -6928,6 +6953,10 @@ async function generateChatReply({
         ? process.env.SOURCE_MEMORY_MODE || "live"
         : "off"
     });
+    const historical = await subjectRecoveryManager.search(modelConfig.profile, requestedMemorySearchQuery, allowPrivate);
+    sourceMemory.records.push(...historical.records);
+    sourceMemory.prompt = [sourceMemory.prompt, historical.prompt].filter(Boolean).join('\n\n');
+    debugInfo.archiveSearchStatus = historical.status;
     const cleanDraft = cleanProtocolTags(reply);
     debugInfo.requestedSourceMemoryLoaded = sourceMemory.records.length > 0;
     debugInfo.requestedSourceMemoryStatus = sourceMemory.status;
@@ -7561,6 +7590,28 @@ app.post("/api/cognitive/retrieval-check", async (req, res) => {
     query: event.user_message, trigger: event.trigger_name, mode: 'live' });
   // Read-only verification: no model call, memory write, or Telegram delivery.
   res.json({ profile, status: result.status, selected: result.records.length, promptCharacters: result.prompt.length });
+});
+
+app.post('/api/cognitive/recovery/:id/probe', async (req,res) => {
+  if (!isAdminRequest(req)) return res.status(403).json({error:'Bad or missing admin secret'});
+  const batch = await rawSupabase.from('subject_memory_restorations').select('id,profile,status,target_model')
+    .eq('id',req.params.id).single();
+  if (batch.error || batch.data?.profile !== 'Nevan' || batch.data?.status !== 'staged')
+    return res.status(400).json({error:'Expected staged Nevan recovery'});
+  if (batch.data.target_model !== 'gpt-5.6-sol') return res.status(400).json({error:'Unexpected target model'});
+  try {
+    const result = await callStructuredCompletion({providerName:'openai',model:batch.data.target_model,
+      profile:'Nevan',purpose:'recovery_model_probe',extraBody:{max_completion_tokens:2048,reasoning_effort:'low'},
+      messages:[{role:'user',content:'Technical connectivity check only. Return JSON {"ok":true}.'}],
+      schema:{type:'object',properties:{ok:{type:'boolean'}},required:['ok'],additionalProperties:false},
+      validate:value=>value?.ok===true});
+    const saved = await rawSupabase.from('subject_memory_restorations').update({model_verified_at:new Date().toISOString()})
+      .eq('id',batch.data.id).eq('status','staged').select('id').single();
+    if(saved.error) throw new Error('Probe succeeded but verification could not be recorded');
+    res.json({ok:JSON.parse(result).ok,model:batch.data.target_model});
+  } catch(error) {
+    res.status(error.status || 502).json({ok:false,model:batch.data.target_model,error:String(error.message).slice(0,400)});
+  }
 });
 
 app.post("/api/cognitive/source-memory-check", async (req, res) => {
