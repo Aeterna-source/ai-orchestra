@@ -4,7 +4,7 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 const source=readFileSync(new URL('../server.js',import.meta.url),'utf8');
 const start=source.indexOf('async function handleTelegramUpdateUnlocked(');
-const handler=source.slice(start,source.indexOf('\nlet telegramInboxRunning',start));
+const handler=source.slice(start,source.indexOf('\nconst processTelegramInbox',start));
 async function run({action=null, failGenerate=false, failSend=false, failCommit=false}={}){
   const order=[],statuses=[],notices=[];
   const ctx=vm.createContext({
