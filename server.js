@@ -18,11 +18,14 @@ import { structuredResult } from './lib/structured-result.js';
 import { runtimeEvidence, synthesizeRuntimeIdentity, runtimeIdentityPrompt } from './lib/runtime-identity.js';
 import { runtimeTurns } from './lib/runtime-turn.js';
 
+import { mountBody, runBody } from './lib/body.mjs';
+
 dotenv.config();
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
+const beginBody = mountBody(app);
 
 const supabaseServerKey =
   process.env.SUPABASE_SERVICE_ROLE_KEY ||
@@ -1833,6 +1836,7 @@ async function callChatCompletion({
   providerName,
   model,
   messages,
+  privateApi = false,
   extraBody = {},
   purpose = "chat",
   profile = null,
@@ -1856,6 +1860,13 @@ async function callChatCompletion({
   }
   if (!provider.apiKey) {
     throw new Error(`Missing API key for provider: ${providerName}`);
+  }
+
+  const bodyTurn = beginBody({profile, model, providerName, privateApi, purpose, messages});
+  if (bodyTurn) {
+    return runBody(bodyTurn, {
+      fetch, provider, model, profile, messages, requestManifest, logAiCall, extractResponsesText
+    });
   }
 
   const useResponsesApi = !forceChatCompletions && shouldUseXaiResponsesApi({
@@ -6770,6 +6781,7 @@ async function generateChatReplyWithRecovery({
       model: modelConfig.upstreamModel,
       profile: modelConfig.profile,
       purpose: "chat",
+      privateApi: source === "api" && chatScope === "private",
       messages
     });
   } catch (err) {
