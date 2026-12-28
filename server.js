@@ -1,3 +1,4 @@
+import { episodeProtocol, enabled as episodeEnabled, stripEpisodeTags, resolveEpisode } from './nevan-recall.js';
 import { createHash as pairHash } from 'node:crypto';
 import express from "express";
 import { fileURLToPath } from 'node:url';
@@ -1148,7 +1149,7 @@ function extractConversationAction(text = "") {
 }
 
 function cleanProtocolTags(text = "") {
-  return text
+  return stripEpisodeTags(text)
     .replace(MEMORY_REQUEST_PATTERN, "")
     .replace(MEMORY_SEARCH_PATTERN, "")
     .replace(CORE_REQUEST_PATTERN, "")
@@ -4281,6 +4282,7 @@ async function logCoreRequest({
 }
 
 async function logContextPacket({
+  peripheral = null,
   model,
   modelConfig,
   source,
@@ -4310,6 +4312,7 @@ async function logContextPacket({
       full_fallback_count: fallbackContext.fullCount || 0,
       compact_fallback_count: fallbackContext.compactCount || 0,
       packet: {
+        ...(peripheral ? { peripheral } : {}),
         stateCards: cognitiveContext.stateCards || [],
         intentions: cognitiveContext.intentions || [],
         metaMemory: cognitiveContext.metaMemory || [],
@@ -6826,7 +6829,12 @@ async function generateChatReplyWithRecovery({
     }
   }
 
+  const canRecall = COGNITIVE_OS_ENABLED && COGNITIVE_OS_CONTEXT_ENABLED &&
+    episodeEnabled(modelConfig, chatScope, source, process.env.SOURCE_MEMORY_MODE || 'live');
   const contextPacket = await logContextPacket({
+    peripheral: canRecall && bodyState ? {
+      means: bodyState.means, raw_means: bodyState.raw_means, revision: bodyState.revision
+    } : null,
     model,
     modelConfig,
     source,
@@ -6846,7 +6854,7 @@ async function generateChatReplyWithRecovery({
     currentUserMessage = userMessage
   } = {}) => [
     { role: "system", content: buildSystemPrompt(modelConfig) },
-    { role: "system", content: buildMemoryProtocolPromptForChat(modelConfig, triggerCatalog) },
+    { role: "system", content: buildMemoryProtocolPromptForChat(modelConfig, triggerCatalog) + (canRecall ? episodeProtocol : '') },
     ...(recoveryContext.prompt ? [{role:'system', content: recoveryContext.prompt + (!runtimeTurn?.previous ? '\nIMPORTED_STATE_SEED:\n'+JSON.stringify(recoveryContext.seed) : ''), contextBlock:{id:'recovery', required:true}}] : []),
     ...(cognitivePromptForChat ? [{ role: "system", content: cognitivePromptForChat, contextBlock: { id: 'cognitive', priority: 15 } }] : []),
     ...(derivedMemory.prompt ? [{ role: "system", content: derivedMemory.prompt, contextBlock: { id: 'derived', priority: 20 } }] : []),
@@ -7183,6 +7191,15 @@ async function generateChatReplyWithRecovery({
 
   let impulse=null;
   let roomAction=null;
+  if (canRecall) {
+    reply = await resolveEpisode({
+      db: supabase, reply, messages,
+      complete: input => callChatCompletion({
+        providerName: modelConfig.provider, model: modelConfig.upstreamModel,
+        profile: modelConfig.profile, purpose: 'episode_recall_followup', messages: input
+      })
+    });
+  }
   if(bodyState) [reply,impulse]=takeDrive(reply);
   if(bodyState?.room) [reply,roomAction]=takeRoomAction(reply);
   const conversationAction = extractConversationAction(reply);
