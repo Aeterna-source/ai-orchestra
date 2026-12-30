@@ -8790,8 +8790,8 @@ async function nevanReflectWeb(rpc,ticket,ctx,view=null) {
 }
 
 async function nevanFreeWindow() {
-  const local = new Intl.DateTimeFormat('en-GB', {timeZone:'Europe/Kyiv',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date());
-  if (!/^(10|15|20):0[0-9]$/.test(local)) return;
+  // The database atomically claims a scheduled slot or a private one-shot request.
+  // An idle poll returns null without contacting the model.
   const rpc = async args => {
     const {data,error}=await rawSupabase.rpc('nevan_free_v1',args).abortSignal(AbortSignal.timeout(8000));
     if(error) throw Error('free RPC');
@@ -8828,7 +8828,12 @@ async function nevanFreeWindow() {
         body:JSON.stringify({model:'gpt-5.6-sol',store:false,reasoning_effort:'low',max_completion_tokens:1500,
           response_format:{type:'json_object'},messages:[{role:'system',content:prompt},{role:'user',content:JSON.stringify(ctx)}]})
       });
-      if(!response.ok) throw Error('provider');
+      if(!response.ok) {
+        const code=(await response.json().catch(()=>null))?.error?.code;
+        const kind=['insufficient_quota','rate_limit_exceeded','invalid_api_key','model_not_found','billing_hard_limit_reached'].includes(code) ? code : 'other';
+        console.warn('[Nevan free] provider',response.status,kind);
+        throw Error('provider');
+      }
       const out=await response.json();
       result.p_in=out.usage?.prompt_tokens??null;
       result.p_out=out.usage?.completion_tokens??null;
