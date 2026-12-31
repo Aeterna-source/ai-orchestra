@@ -8378,6 +8378,27 @@ async function maybeReactToTelegramMessage(botConfig, message) {
 }
 
 async function handleTelegramUpdate(botConfig, update) {
+  // Private desk mail bypasses the dialogue, runtime, memory and group pipeline.
+  const msg = getTelegramMessage(update);
+  const mail = botConfig.key === 'nevan' && msg && getTelegramText(msg).trim().match(/^(?:💌\uFE0F?|\/(letter|mailbox)(?:@(\w+))?(?=\s|$))\s*([\s\S]*)$/iu);
+  if (mail) {
+    if (msg.chat?.type !== 'private' || msg.from?.id !== msg.chat.id || msg.from?.is_bot ||
+        !isAllowedTelegramMessage(msg) || (mail[2] && mail[2].toLowerCase() !== botConfig.username.toLowerCase())) return;
+    let notice;
+    if (update.edited_message) notice = 'Редагування в Telegram не змінює скриньку. Напиши новий лист окремо.';
+    else if (!msg.text || msg.forward_origin) notice = 'Надішли лист окремим текстом без вкладень і пересилання.';
+    else {
+      try {
+        const {data,error} = await rawSupabase.rpc('nevan_mailbox_v1', {
+          p_update: update.update_id, p_body: mail[1]?.toLowerCase() === 'mailbox' ? null : mail[3].trim()
+        }).abortSignal(AbortSignal.timeout(8000));
+        if (error || typeof data !== 'string') throw Error('mail');
+        notice = data;
+      } catch { notice = 'Скринька не підтвердила операцію. Перевір /mailbox перед повторним надсиланням.'; }
+    }
+    if (!await telegramApi(botConfig,'sendMessage',{chat_id:msg.chat.id,text:notice,disable_notification:true})) throw Error('Mailbox notice unavailable');
+    return;
+  }
   let entered = false;
   try {
     return await runtimeContinuity.withTurn(resolveModelConfig(botConfig.model).profile, () => {
